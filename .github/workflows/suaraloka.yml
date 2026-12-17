@@ -1,0 +1,452 @@
+# Suaraloka - MP3 player Android, build APK + Release otomatis.
+# Simpan file ini di repository GitHub sebagai: .github/workflows/suaraloka.yml
+# Semua kode aplikasi ada di dalam file ini, tidak perlu file lain.
+
+name: Suaraloka APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths: [".github/workflows/suaraloka.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Siapkan Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Tulis kode aplikasi
+        run: |
+          mkdir -p src res/drawable
+          cat > AndroidManifest.xml <<'SUARALOKA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.suaraloka.player">
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <application android:label="Suaraloka" android:icon="@drawable/icon" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustPan">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".PlayerService" android:exported="false" />
+              </application>
+          </manifest>
+          SUARALOKA_EOF
+
+          cat > res/drawable/icon.xml <<'SUARALOKA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FF7A45" android:pathData="M54,4a50,50 0,1 0,0.1 0z" />
+              <path android:fillColor="#15121F" android:pathData="M46,30L78,24L78,66a11,9 0,1 1,-6 -8L72,38L52,42L52,74a11,9 0,1 1,-6 -8z" />
+          </vector>
+          SUARALOKA_EOF
+
+          cat > src/Song.java <<'SUARALOKA_EOF'
+          package com.suaraloka.player;
+
+          public class Song {
+              final long id;
+              final String title, artist, path;
+              final long duration;
+
+              Song(long id, String title, String artist, String path, long duration) {
+                  this.id = id;
+                  this.title = title;
+                  this.artist = artist;
+                  this.path = path;
+                  this.duration = duration;
+              }
+          }
+          SUARALOKA_EOF
+
+          cat > src/PlayerService.java <<'SUARALOKA_EOF'
+          package com.suaraloka.player;
+
+          import android.app.Notification;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.media.AudioManager;
+          import android.media.MediaMetadata;
+          import android.media.MediaPlayer;
+          import android.media.audiofx.Equalizer;
+          import android.media.session.MediaSession;
+          import android.media.session.PlaybackState;
+          import android.os.Binder;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import android.os.SystemClock;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          public class PlayerService extends Service {
+              static final int REPEAT_OFF = 0, REPEAT_ALL = 1, REPEAT_ONE = 2;
+
+              interface Listener { void onChange(); }
+
+              class LocalBinder extends Binder {
+                  PlayerService get() { return PlayerService.this; }
+              }
+
+              private final IBinder binder = new LocalBinder();
+              private final List<Song> queue = new ArrayList<Song>();
+              private final List<Integer> order = new ArrayList<Integer>();
+              private final Handler handler = new Handler();
+              private MediaPlayer player;
+              private MediaSession session;
+              private AudioManager audio;
+              private Equalizer equalizer;
+              private Listener listener;
+              private int pos = -1, failures = 0;
+              private boolean prepared, playWhenReady, resumeAfterFocus;
+              boolean shuffle;
+              int repeat = REPEAT_ALL;
+              float speed = 1f;
+              int preset = -1;
+              long sleepAt = 0;
+
+              private final Runnable sleeper = new Runnable() {
+                  public void run() {
+                      sleepAt = 0;
+                      if (isPlaying()) pause();
+                  }
+              };
+
+              private final BroadcastReceiver noisy = new BroadcastReceiver() {
+                  public void onReceive(Context c, Intent i) { if (isPlaying()) pause(); }
+              };
+
+              private final AudioManager.OnAudioFocusChangeListener focus = new AudioManager.OnAudioFocusChangeListener() {
+                  public void onAudioFocusChange(int change) {
+                      if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                          player.setVolume(1f, 1f);
+                          if (resumeAfterFocus) play();
+                          resumeAfterFocus = false;
+                      } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                          player.setVolume(0.3f, 0.3f);
+                      } else {
+                          boolean was = isPlaying();
+                          if (was) pause();
+                          resumeAfterFocus = was && change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT;
+                      }
+                  }
+              };
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  player = new MediaPlayer();
+                  player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+                  player.setAudioStreamType(AudioManager.STREAM_MUSIC);
+                  player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                      public void onPrepared(MediaPlayer mp) {
+                          prepared = true;
+                          failures = 0;
+                          if (playWhenReady) play(); else changed();
+                      }
+                  });
+                  player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                      public void onCompletion(MediaPlayer mp) {
+                          if (repeat == REPEAT_ONE) {
+                              play();
+                          } else if (repeat == REPEAT_OFF && pos == order.size() - 1) {
+                              changed();
+                          } else {
+                              next();
+                          }
+                      }
+                  });
+                  player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                      public boolean onError(MediaPlayer mp, int what, int extra) {
+                          prepared = false;
+                          if (++failures < queue.size()) next(); else changed();
+                          return true;
+                      }
+                  });
+                  try {
+                      equalizer = new Equalizer(0, player.getAudioSessionId());
+                  } catch (Exception e) {
+                      equalizer = null;
+                  }
+                  session = new MediaSession(this, "Suaraloka");
+                  session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+                  session.setCallback(new MediaSession.Callback() {
+                      @Override public void onPlay() { play(); }
+                      @Override public void onPause() { pause(); }
+                      @Override public void onSkipToNext() { next(); }
+                      @Override public void onSkipToPrevious() { previous(); }
+                      @Override public void onSeekTo(long ms) { seek((int) ms); }
+                  });
+                  session.setActive(true);
+                  registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+                  createChannel();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return binder; }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  String action = intent == null ? null : intent.getAction();
+                  if ("toggle".equals(action)) toggle();
+                  else if ("next".equals(action)) next();
+                  else if ("prev".equals(action)) previous();
+                  else if ("close".equals(action)) {
+                      pause();
+                      stopForeground(true);
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  handler.removeCallbacks(sleeper);
+                  unregisterReceiver(noisy);
+                  audio.abandonAudioFocus(focus);
+                  if (equalizer != null) equalizer.release();
+                  session.release();
+                  player.release();
+                  super.onDestroy();
+              }
+
+              void setListener(Listener l) { listener = l; }
+
+              void start(List<Song> songs, int index) {
+                  queue.clear();
+                  queue.addAll(songs);
+                  buildOrder(index);
+                  load(true);
+              }
+
+              private void buildOrder(int current) {
+                  order.clear();
+                  for (int i = 0; i < queue.size(); i++) order.add(i);
+                  if (shuffle) {
+                      Collections.shuffle(order);
+                      order.remove(Integer.valueOf(current));
+                      order.add(0, current);
+                      pos = 0;
+                  } else {
+                      pos = current;
+                  }
+              }
+
+              void setShuffle(boolean value) {
+                  int current = pos >= 0 ? order.get(pos) : -1;
+                  shuffle = value;
+                  if (current >= 0) buildOrder(current);
+                  changed();
+              }
+
+              Song current() {
+                  return pos >= 0 && pos < order.size() ? queue.get(order.get(pos)) : null;
+              }
+
+              private void load(boolean autoPlay) {
+                  Song s = current();
+                  if (s == null) return;
+                  prepared = false;
+                  playWhenReady = autoPlay;
+                  startService(new Intent(this, PlayerService.class));
+                  try {
+                      player.reset();
+                      player.setDataSource(s.path);
+                      player.prepareAsync();
+                  } catch (Exception e) {
+                      if (++failures < queue.size()) next();
+                      return;
+                  }
+                  changed();
+              }
+
+              boolean isPlaying() { return prepared && player.isPlaying(); }
+              int position() { return prepared ? player.getCurrentPosition() : 0; }
+              int duration() { return prepared ? player.getDuration() : 0; }
+
+              void toggle() {
+                  if (isPlaying()) pause(); else play();
+              }
+
+              void play() {
+                  if (!prepared) {
+                      playWhenReady = true;
+                      return;
+                  }
+                  int result = audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                  if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
+                  startService(new Intent(this, PlayerService.class));
+                  player.start();
+                  applySpeed();
+                  changed();
+              }
+
+              void pause() {
+                  playWhenReady = false;
+                  resumeAfterFocus = false;
+                  if (isPlaying()) player.pause();
+                  changed();
+              }
+
+              void next() {
+                  if (order.isEmpty()) return;
+                  pos = (pos + 1) % order.size();
+                  load(true);
+              }
+
+              void previous() {
+                  if (order.isEmpty()) return;
+                  if (position() > 3000) {
+                      seek(0);
+                      return;
+                  }
+                  pos = (pos - 1 + order.size()) % order.size();
+                  load(true);
+              }
+
+              void seek(int ms) {
+                  if (prepared) player.seekTo(ms);
+                  changed();
+              }
+
+              void setSpeed(float value) {
+                  speed = value;
+                  if (isPlaying()) applySpeed();
+                  changed();
+              }
+
+              private void applySpeed() {
+                  try {
+                      player.setPlaybackParams(player.getPlaybackParams().setSpeed(speed));
+                  } catch (Exception e) {
+                      speed = 1f;
+                  }
+              }
+
+              String[] presets() {
+                  if (equalizer == null) return new String[0];
+                  String[] names = new String[equalizer.getNumberOfPresets()];
+                  for (int i = 0; i < names.length; i++) names[i] = equalizer.getPresetName((short) i);
+                  return names;
+              }
+
+              void setPreset(int index) {
+                  if (equalizer == null) return;
+                  preset = index;
+                  if (index >= 0) equalizer.usePreset((short) index);
+                  equalizer.setEnabled(index >= 0);
+              }
+
+              void setSleep(int minutes) {
+                  handler.removeCallbacks(sleeper);
+                  sleepAt = 0;
+                  if (minutes > 0) {
+                      sleepAt = SystemClock.elapsedRealtime() + minutes * 60000L;
+                      handler.postDelayed(sleeper, minutes * 60000L);
+                  }
+              }
+
+              private void changed() {
+                  Song s = current();
+                  if (s != null) {
+                      session.setMetadata(new MediaMetadata.Builder()
+                              .putString(MediaMetadata.METADATA_KEY_TITLE, s.title)
+                              .putString(MediaMetadata.METADATA_KEY_ARTIST, s.artist)
+                              .putLong(MediaMetadata.METADATA_KEY_DURATION, s.duration)
+                              .build());
+                      session.setPlaybackState(new PlaybackState.Builder()
+                              .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                                      | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO
+                                      | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                              .setState(isPlaying() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                                      position(), speed)
+                              .build());
+                      startForeground(1, buildNotification(s));
+                  }
+                  if (listener != null) listener.onChange();
+              }
+
+              private PendingIntent action(String name, int code) {
+                  Intent i = new Intent(this, PlayerService.class).setAction(name);
+                  return PendingIntent.getService(this, code, i,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              // Channel dibuat lewat reflection supaya tetap bisa dikompilasi dengan SDK lama.
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT < 26) return;
+                  try {
+                      Class<?> type = Class.forName("android.app.NotificationChannel");
+                      Object channel = type.getConstructor(String.class, CharSequence.class, int.class)
+                              .newInstance("play", "Pemutar", 2);
+                      NotificationManager.class.getMethod("createNotificationChannel", type)
+                              .invoke(getSystemService(NOTIFICATION_SERVICE), channel);
+                  } catch (Exception e) {
+                      throw new RuntimeException(e);
+                  }
+              }
+
+              private Notification buildNotification(Song s) {
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  Notification.Builder b = new Notification.Builder(this)
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentTitle(s.title)
+                          .setContentText(s.artist)
+                          .setContentIntent(open)
+                          .setOnlyAlertOnce(true)
+                          .setVisibility(Notification.VISIBILITY_PUBLIC)
+                          .addAction(android.R.drawable.ic_media_previous, "Sebelumnya", action("prev", 1))
+                          .addAction(isPlaying() ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+                                  "Putar", action("toggle", 2))
+                          .addAction(android.R.drawable.ic_media_next, "Berikutnya", action("next", 3))
+                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Tutup", action("close", 4))
+                          .setStyle(new Notification.MediaStyle()
+                                  .setMediaSession(session.getSessionToken())
+                                  .setShowActionsInCompactView(0, 1, 2));
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      try {
+                          Notification.Builder.class.getMethod("setChannelId", String.class).invoke(b, "play");
+                      } catch (Exception e) {
+                          throw new RuntimeException(e);
+                      }
+                  }
+                  return b.build();
+              }
+          }
+          SUARALOKA_EOF
+
+          cat > src/VinylView.java <<'SUARALOKA_EOF'
+          package com.suaraloka.player;
+
+          import android.content.Context;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapShader;
+          import android.graphics.Canvas;
+          import android.graphics.Matrix;
+          import android.graphics.Paint;
+          import android.graphics.Shader;
+          import android.os.SystemClock;
+        
